@@ -121,7 +121,9 @@ extern "C" void DRV_IR_ISR(void* arg);
 extern void IR_ISR(float period_us);
 
 static int8_t ir_chan = -1;
-static float ir_periodus = 10;   // крок ISR, мкс (фактичний період повертає HAL)
+static float ir_periodus = 50;   // крок ISR, мкс; змінюється командою IRPeriod
+static uint32_t ir_period_int = 50;  // integer copy of period for the tick-mode ISR
+static int ir_tick_mode = 0;         // 0 = legacy float ISR, 1 = integer tick ISR (IRTick on/off)
 
 void timerConfigForReceive() {
 	// nothing here`
@@ -131,6 +133,8 @@ void _timerConfigForReceive() {
 	ir_counter = 0;
 
 	ir_chan = HAL_RequestHWTimer(ir_periodus, &ir_periodus, DRV_IR_ISR, NULL);
+	ir_period_int = (uint32_t)(ir_periodus + 0.5f);
+	if (ir_period_int < 1) ir_period_int = 1;
 	ADDLOG_INFO(LOG_FEATURE_IR, (char *)"ir timer %u, %.2f us period", ir_chan, ir_periodus);
 }
 
@@ -187,7 +191,9 @@ public:
 		sendPin = aSendPin;
 		our_us = 0;
 		our_ms = 0;
+		our_tick_us = 0;
 		currentFreq = 0;
+		tick_carry = 0;
 		resetsendqueue();
 	}
 	~myIRsend() { }
@@ -202,12 +208,25 @@ public:
 		space(ms * 1000);
 	}
 
+	// tick mode: convert microseconds to whole ticks, carrying the rounding residue
+	// so that the cumulative error stays within one tick. Never returns 0.
+	int32_t toQueueValue(uint32_t us) {
+		if (!ir_tick_mode) return (int32_t)us;
+		float p = ir_periodus;
+		if (p < 1.0f) p = 1.0f;
+		float total = (float)us + tick_carry;
+		int32_t ticks = (int32_t)(total / p);
+		if (ticks < 1) ticks = 1;
+		tick_carry = total - (float)ticks * p;
+		return ticks;
+	}
+
 	uint16_t mark(uint16_t aMarkMicros) {
 		// sends a high for aMarkMicros
 		uint32_t newtimein = (timein + 1) % (SEND_MAXBITS * 2);
 		if (newtimein != timeout) {
 			// store mark bits in highest +ve bit of count
-			times[timein] = aMarkMicros | 0x10000000;
+			times[timein] = toQueueValue(aMarkMicros) | 0x10000000;
 			timein = newtimein;
 			timecount++;
 			timecounttotal++;
@@ -222,7 +241,7 @@ public:
 		// sends a low for aMarkMicros
 		uint32_t newtimein = (timein + 1) % (SEND_MAXBITS * 2);
 		if (newtimein != timeout) {
-			times[timein] = aMarkMicros;
+			times[timein] = toQueueValue(aMarkMicros);
 			timein = newtimein;
 			timecount++;
 			timecounttotal++;
@@ -256,6 +275,7 @@ public:
 		currentsendtime = 0;
 		currentbitval = 0;
 		timecounttotal = 0;
+		tick_carry = 0;
 	}
 	int32_t times[SEND_MAXBITS * 2]; // enough for 128 bits
 	volatile unsigned short timein;
@@ -273,6 +293,7 @@ public:
 		}
 		return val;
 	}
+	float tick_carry;        // rounding residue in microseconds (tick mode)
 	int currentsendtime;
 	int currentbitval;
 
@@ -281,6 +302,7 @@ public:
 	uint32_t currentFreq;
 
 	uint32_t our_ms;
+	uint32_t our_tick_us;   // integer microsecond accumulator for tick mode
 	float our_us;
 };
 
@@ -289,68 +311,97 @@ public:
 myIRsend *pIRsend = NULL;
 IRrecv *ourReceiver = NULL;
 
+// apply pin level through PWM, only when it changes
+static inline void ir_apply_pin(myIRsend *s, int pinval) {
+	uint32_t duty = s->pwmduty;
+	if (!pinval) {
+		duty = gIRPinPolarity ? 50 : 0;
+	}
+	if ((int)duty != ir_last_duty) {
+		HAL_PIN_PWM_Update(s->sendPin, duty);
+		ir_last_duty = (int)duty;
+	}
+}
+
+// legacy ISR: float arithmetic, remainder correction per element (IRTick off)
+static int ir_isr_legacy(myIRsend *s) {
+	int sending = 0;
+	s->our_us += ir_periodus;
+	if (s->our_us > 1000) {
+		s->our_ms++;
+		s->our_us -= 1000;
+	}
+	if (s->currentsendtime) {
+		sending = 1;
+		s->currentsendtime -= ir_periodus;
+		if (s->currentsendtime <= 0) {
+			int32_t remains = s->currentsendtime;
+			int32_t newtime = s->getsendqueue();
+			if (0 == newtime) {
+				s->currentsendtime = 0;
+				s->currentbitval = 0;
+			}
+			else {
+				s->currentbitval = (newtime & 0x10000000) ? 1 : 0;
+				s->currentsendtime = (newtime & 0xfffffff);
+				s->currentsendtime += remains;
+			}
+		}
+	}
+	else {
+		int32_t newtime = s->getsendqueue();
+		if (!newtime) {
+			s->currentsendtime = 0;
+			s->currentbitval = 0;
+		}
+		else {
+			sending = 1;
+			s->currentsendtime = (newtime & 0xfffffff);
+			s->currentbitval = (newtime & 0x10000000) ? 1 : 0;
+		}
+	}
+	ir_apply_pin(s, s->currentbitval);
+	return sending;
+}
+
+// tick ISR: no float. Queue values are already tick counts (see toQueueValue),
+// each element lasts exactly that many ticks.
+static int ir_isr_ticks(myIRsend *s) {
+	int sending = 0;
+	s->our_tick_us += ir_period_int;
+	if (s->our_tick_us > 1000) {
+		s->our_ms++;
+		s->our_tick_us -= 1000;
+	}
+	if (s->currentsendtime == 0) {
+		int32_t v = s->getsendqueue();
+		if (v == 0) {
+			s->currentbitval = 0;
+		}
+		else {
+			s->currentbitval = (v & 0x10000000) ? 1 : 0;
+			s->currentsendtime = v & 0xfffffff;
+		}
+	}
+	if (s->currentsendtime > 0) {
+		sending = 1;
+		s->currentsendtime--;
+	}
+	ir_apply_pin(s, s->currentbitval);
+	return sending;
+}
+
 // this is our ISR.
-// it is called every 50us, so we need to work on making it as efficient as possible.
+// it is called every period (IRPeriod), keep it short.
 extern "C" void DRV_IR_ISR(void* arg)
 {
 	int sending = 0;
 	if (pIRsend) {
-		pIRsend->our_us += ir_periodus;
-		if (pIRsend->our_us > 1000) {
-			pIRsend->our_ms++;
-			pIRsend->our_us -= 1000;
-		}
-
-		int pinval = 0;
-		if (pIRsend->currentsendtime) {
-			sending = 1;
-			pIRsend->currentsendtime -= ir_periodus;
-			if (pIRsend->currentsendtime <= 0) {
-				int32_t remains = pIRsend->currentsendtime;
-				int32_t newtime = pIRsend->getsendqueue();
-				if (0 == newtime) {
-					// if it was the last one
-					pIRsend->currentsendtime = 0;
-					pIRsend->currentbitval = 0;
-				}
-				else {
-					// we got a new time
-					// store mark bits in highest +ve bit of count
-					pIRsend->currentbitval = (newtime & 0x10000000) ? 1 : 0;
-					pIRsend->currentsendtime = (newtime & 0xfffffff);
-					// adjust the us value to keep the running accuracy
-					// and avoid a running error?
-					// note remains is -ve
-					pIRsend->currentsendtime += remains;
-				}
-			}
+		if (ir_tick_mode) {
+			sending = ir_isr_ticks(pIRsend);
 		}
 		else {
-			int32_t newtime = pIRsend->getsendqueue();
-			if (!newtime) {
-				pIRsend->currentsendtime = 0;
-				pIRsend->currentbitval = 0;
-			}
-			else {
-				sending = 1;
-				pIRsend->currentsendtime = (newtime & 0xfffffff);
-				pIRsend->currentbitval = (newtime & 0x10000000) ? 1 : 0;
-			}
-		}
-		pinval = pIRsend->currentbitval;
-
-		uint32_t duty = pIRsend->pwmduty;
-		if (!pinval) {
-			if (gIRPinPolarity) {
-				duty = 50;
-			}
-			else {
-				duty = 0;
-			}
-		}
-		if ((int)duty != ir_last_duty) {
-			HAL_PIN_PWM_Update(pIRsend->sendPin, duty);
-			ir_last_duty = (int)duty;
+			sending = ir_isr_legacy(pIRsend);
 		}
 	}
 
@@ -497,6 +548,77 @@ extern "C" commandResult_t IR_Send_Cmd(const void *context, const char *cmd, con
 		ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IR NOT send (no IRsend running) %s protocol %d addr 0x%X cmd 0x%X repeats %d", args, (int)protocol, (int)addr, (int)command, (int)repeats);
 	}
 	return CMD_RES_ERROR;
+}
+
+// IRPeriod <us> - change ISR tick period at runtime (5..1000 us).
+// Without argument shows the current period.
+extern "C" commandResult_t IR_Period_Cmd(const void *context, const char *cmd, const char *args_in, int cmdFlags) {
+	if (!args_in || !*args_in) {
+		ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRPeriod: current period %.2f us", ir_periodus);
+		return CMD_RES_OK;
+	}
+	long req = strtol(args_in, NULL, 10);
+	if (req < 5 || req > 1000) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPeriod: value %d out of range 5..1000 us", (int)req);
+		return CMD_RES_BAD_ARGUMENT;
+	}
+	if (ir_chan < 0) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPeriod: IR timer is not running");
+		return CMD_RES_ERROR;
+	}
+	if (pIRsend && (pIRsend->timecount > 0 || pIRsend->currentsendtime != 0)) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPeriod: transmission in progress, try again later");
+		return CMD_RES_ERROR;
+	}
+
+	_timer_disable();
+	HAL_HWTimerDeinit(ir_chan);
+	ir_chan = -1;
+
+	ir_periodus = (float)req;
+	ir_last_duty = -1;
+	_timerConfigForReceive();   // HAL writes the real period back into ir_periodus
+	if (ir_chan < 0) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPeriod: HAL failed to start timer");
+		return CMD_RES_ERROR;
+	}
+	_timer_enable();
+
+	ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRPeriod: requested %d us, HAL actual %.2f us", (int)req, ir_periodus);
+	return CMD_RES_OK;
+}
+
+// IRTick on|off - integer tick ISR (no float in interrupt) on/off. No arg shows mode.
+extern "C" commandResult_t IR_Tick_Cmd(const void *context, const char *cmd, const char *args_in, int cmdFlags) {
+	if (!args_in || !*args_in) {
+		ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRTick: mode %s, period %.2f us", ir_tick_mode ? "on" : "off", ir_periodus);
+		return CMD_RES_OK;
+	}
+	int newmode;
+	if (!my_strnicmp(args_in, "on", 2)) newmode = 1;
+	else if (!my_strnicmp(args_in, "off", 3)) newmode = 0;
+	else {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRTick: use 'IRTick on' or 'IRTick off'");
+		return CMD_RES_BAD_ARGUMENT;
+	}
+	if (!pIRsend) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRTick: IRsend not initialized");
+		return CMD_RES_ERROR;
+	}
+	if (newmode == ir_tick_mode) {
+		ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRTick: already %s", newmode ? "on" : "off");
+		return CMD_RES_OK;
+	}
+	if (pIRsend->timecount > 0 || pIRsend->currentsendtime != 0) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRTick: transmission in progress, try again later");
+		return CMD_RES_ERROR;
+	}
+	ir_tick_mode = newmode;
+	pIRsend->tick_carry = 0;
+	pIRsend->currentbitval = 0;
+	ir_last_duty = -1;
+	ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRTick: mode set to %s (period %.2f us)", newmode ? "on" : "off", ir_periodus);
+	return CMD_RES_OK;
 }
 
 extern "C" commandResult_t IR_Enable(const void *context, const char *cmd, const char *args_in, int cmdFlags) {
@@ -831,6 +953,16 @@ extern "C" void DRV_IR_Init() {
 			//cmddetail:"fn":"IR_Param","file":"driver/drv_ir_new.cpp","requires":"ENABLE_DRIVER_IRREMOTEESP (IRremoteESP8266)",
 			//cmddetail:"examples":""}
 			CMD_RegisterCommand("IRParam",IR_Param, NULL);
+			//cmddetail:{"name":"IRPeriod","args":"[us]",
+			//cmddetail:"descr":"Set IR ISR tick period in microseconds (5..1000). No arg shows current value",
+			//cmddetail:"fn":"IR_Period_Cmd","file":"driver/drv_ir_new.cpp","requires":"ENABLE_DRIVER_IRREMOTEESP (IRremoteESP8266)",
+			//cmddetail:"examples":""}
+			CMD_RegisterCommand("IRPeriod", IR_Period_Cmd, NULL);
+			//cmddetail:{"name":"IRTick","args":"[on|off]",
+			//cmddetail:"descr":"Integer tick mode for IR TX (no float in ISR). Changes only when no transmission is in progress",
+			//cmddetail:"fn":"IR_Tick_Cmd","file":"driver/drv_ir_new.cpp","requires":"ENABLE_DRIVER_IRREMOTEESP (IRremoteESP8266)",
+			//cmddetail:"examples":""}
+			CMD_RegisterCommand("IRTick", IR_Tick_Cmd, NULL);
 			CMD_RegisterCommand("IRSendRaw", IR_SendRaw_Cmd, NULL);
 		}
 	}
