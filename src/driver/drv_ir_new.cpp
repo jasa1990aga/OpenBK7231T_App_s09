@@ -121,7 +121,7 @@ extern "C" void DRV_IR_ISR(void* arg);
 extern void IR_ISR(float period_us);
 
 static int8_t ir_chan = -1;
-static float ir_periodus = 50;
+static float ir_periodus = 10;   // крок ISR, мкс (фактичний період повертає HAL)
 
 void timerConfigForReceive() {
 	// nothing here`
@@ -177,6 +177,9 @@ SpoofIrReceiver IrReceiver;
 // and then every 50us service the rolling buffer, changing the PWM from 0 duty to 50% duty
 // appropriately.
 #define SEND_MAXBITS 128
+
+// last duty written to PWM; -1 = unknown (forces a write)
+static int ir_last_duty = -1;
 
 class myIRsend : public IRsend {
 public:
@@ -241,6 +244,7 @@ public:
 			ADDLOG_INFO(LOG_FEATURE_IR, (char *)"enableIROut %d freq %d duty",(int)freq, (int)duty);
 			currentFreq = freq;
 			HAL_PIN_PWM_Start(sendPin, freq);
+			ir_last_duty = -1;
 		}
 	}
 
@@ -344,7 +348,10 @@ extern "C" void DRV_IR_ISR(void* arg)
 				duty = 0;
 			}
 		}
-		HAL_PIN_PWM_Update(pIRsend->sendPin, duty);
+		if ((int)duty != ir_last_duty) {
+			HAL_PIN_PWM_Update(pIRsend->sendPin, duty);
+			ir_last_duty = (int)duty;
+		}
 	}
 
 	// is someone really wants rx and TX at the same time, then allow it.
@@ -706,10 +713,13 @@ extern "C" commandResult_t IR_SendRaw_Cmd(const void *context, const char *cmd, 
 		long val = strtol(p, &endptr, 10);
 		if (p == endptr) { p++; continue; }
 		p = endptr;
-		if (val > 0) {
-			if (val > 100000) val = 100000;
-			rawData[count++] = (uint32_t)val;
+		if (val <= 0) {
+			ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRSendRaw: zero/invalid timing at index %d, frame rejected", (int)count);
+			free(rawData);
+			return CMD_RES_BAD_ARGUMENT;
 		}
+		if (val > 100000) val = 100000;
+		rawData[count++] = (uint32_t)val;
 	}
 
 	// Дочекатися завершення попередньої посилки перед зміною частоти або стартом нової
@@ -930,7 +940,7 @@ extern "C" void DRV_IR_RunFrame() {
 
 						uint32_t counter_in = ir_counter;
 						MQTT_PublishMain_StringString("ir", lastIrReceived.c_str(), 0);
-						uint32_t counter_dur = ((ir_counter - counter_in) * 50) / 1000;
+						uint32_t counter_dur = (uint32_t)(((ir_counter - counter_in) * ir_periodus) / 1000.0f);
 						ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IR MQTT publish %s took %dms", out, counter_dur);
 					}
 					else {
@@ -978,7 +988,7 @@ extern "C" void DRV_IR_RunFrame() {
 					// e.g. on/off button should not toggle on repeats, but up/down probably should eat them.
 					uint32_t counter_in = ir_counter;
 					EventHandlers_FireEvent2(tgType, results.address, results.command);
-					uint32_t counter_dur = ((ir_counter - counter_in) * 50) / 1000;
+					uint32_t counter_dur = (uint32_t)(((ir_counter - counter_in) * ir_periodus) / 1000.0f);
 					ADDLOG_DEBUG(LOG_FEATURE_IR, (char *)"IR fire event took %dms", counter_dur);
 				}
 			} else {
