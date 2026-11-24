@@ -124,6 +124,8 @@ static int8_t ir_chan = -1;
 static float ir_periodus = 50;   // крок ISR, мкс; змінюється командою IRPeriod
 static uint32_t ir_period_int = 50;  // integer copy of period for the tick-mode ISR
 static int ir_tick_mode = 0;         // 0 = legacy float ISR, 1 = integer tick ISR (IRTick on/off)
+static int ir_precise_on = 0;        // IRPrecise N: 1 = tick mode applied to all transmissions
+static float ir_precise_normal_period = 50;  // period to restore when IRPrecise 0
 
 void timerConfigForReceive() {
 	// nothing here`
@@ -558,8 +560,8 @@ extern "C" commandResult_t IR_Period_Cmd(const void *context, const char *cmd, c
 		return CMD_RES_OK;
 	}
 	long req = strtol(args_in, NULL, 10);
-	if (req < 5 || req > 1000) {
-		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPeriod: value %d out of range 5..1000 us", (int)req);
+	if (req < 1 || req > 1000) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPeriod: value %d out of range 1..1000 us", (int)req);
 		return CMD_RES_BAD_ARGUMENT;
 	}
 	if (ir_chan < 0) {
@@ -571,6 +573,8 @@ extern "C" commandResult_t IR_Period_Cmd(const void *context, const char *cmd, c
 		return CMD_RES_ERROR;
 	}
 
+	float old_period = ir_periodus;
+
 	_timer_disable();
 	HAL_HWTimerDeinit(ir_chan);
 	ir_chan = -1;
@@ -579,7 +583,16 @@ extern "C" commandResult_t IR_Period_Cmd(const void *context, const char *cmd, c
 	ir_last_duty = -1;
 	_timerConfigForReceive();   // HAL writes the real period back into ir_periodus
 	if (ir_chan < 0) {
-		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPeriod: HAL failed to start timer");
+		// HAL refused the new period: put the old one back so IR keeps working
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPeriod: HAL refused %d us, restoring %.2f us", (int)req, old_period);
+		ir_periodus = old_period;
+		_timerConfigForReceive();
+		if (ir_chan >= 0) {
+			_timer_enable();
+		}
+		else {
+			ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPeriod: timer lost, reboot required");
+		}
 		return CMD_RES_ERROR;
 	}
 	_timer_enable();
@@ -614,6 +627,7 @@ extern "C" commandResult_t IR_Tick_Cmd(const void *context, const char *cmd, con
 		return CMD_RES_ERROR;
 	}
 	ir_tick_mode = newmode;
+	if (!newmode) ir_precise_on = 0;
 	pIRsend->tick_carry = 0;
 	pIRsend->currentbitval = 0;
 	ir_last_duty = -1;
@@ -875,6 +889,64 @@ extern "C" commandResult_t IR_SendRaw_Cmd(const void *context, const char *cmd, 
 	return CMD_RES_OK;
 }
 
+// IRPrecise <us>
+//   0        - disable precise mode, restore the period used before it was enabled
+//   1..1000  - enable precise mode: tick ISR with this period for ALL IR transmissions
+// Without argument shows the state.
+extern "C" commandResult_t IR_Precise_Cmd(const void *context, const char *cmd, const char *args_in, int cmdFlags) {
+	if (!args_in || !*args_in) {
+		ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRPrecise: %s, period %.2f us", ir_precise_on ? "on" : "off", ir_periodus);
+		return CMD_RES_OK;
+	}
+	if (!pIRsend) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPrecise: IRsend not initialized");
+		return CMD_RES_ERROR;
+	}
+	long req = strtol(args_in, NULL, 10);
+	if (req < 0 || req > 1000) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPrecise: use 0 (off) or 1..1000 us");
+		return CMD_RES_BAD_ARGUMENT;
+	}
+	if (pIRsend->timecount > 0 || pIRsend->currentsendtime != 0) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRPrecise: transmission in progress, try again later");
+		return CMD_RES_ERROR;
+	}
+
+	char buf[16];
+
+	if (req == 0) {
+		if (!ir_precise_on) {
+			ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRPrecise: already off");
+			return CMD_RES_OK;
+		}
+		IR_Tick_Cmd(NULL, NULL, "off", 0);          // also clears ir_precise_on
+		snprintf(buf, sizeof(buf), "%d", (int)(ir_precise_normal_period + 0.5f));
+		IR_Period_Cmd(NULL, NULL, buf, 0);
+		ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRPrecise: off, period restored to %.2f us", ir_periodus);
+		return CMD_RES_OK;
+	}
+
+	// enable (or change period while enabled)
+	if (!ir_precise_on) {
+		ir_precise_normal_period = ir_periodus;
+	}
+	snprintf(buf, sizeof(buf), "%ld", req);
+	if (IR_Period_Cmd(NULL, NULL, buf, 0) != CMD_RES_OK) {
+		// IR_Period_Cmd already restored the old period
+		return CMD_RES_ERROR;
+	}
+	if (!ir_precise_on) {
+		if (IR_Tick_Cmd(NULL, NULL, "on", 0) != CMD_RES_OK) {
+			snprintf(buf, sizeof(buf), "%d", (int)(ir_precise_normal_period + 0.5f));
+			IR_Period_Cmd(NULL, NULL, buf, 0);
+			return CMD_RES_ERROR;
+		}
+		ir_precise_on = 1;
+	}
+	ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRPrecise: on, period %.2f us, applied to all IR transmissions", ir_periodus);
+	return CMD_RES_OK;
+}
+
 
 // test routine to start IR RX and TX
 // currently fixed pins for testing.
@@ -963,6 +1035,11 @@ extern "C" void DRV_IR_Init() {
 			//cmddetail:"fn":"IR_Tick_Cmd","file":"driver/drv_ir_new.cpp","requires":"ENABLE_DRIVER_IRREMOTEESP (IRremoteESP8266)",
 			//cmddetail:"examples":""}
 			CMD_RegisterCommand("IRTick", IR_Tick_Cmd, NULL);
+			//cmddetail:{"name":"IRPrecise","args":"[us]",
+			//cmddetail:"descr":"0 = disable precise IR TX mode, 1..1000 = enable tick mode with this period for all transmissions",
+			//cmddetail:"fn":"IR_Precise_Cmd","file":"driver/drv_ir_new.cpp","requires":"ENABLE_DRIVER_IRREMOTEESP (IRremoteESP8266)",
+			//cmddetail:"examples":""}
+			CMD_RegisterCommand("IRPrecise", IR_Precise_Cmd, NULL);
 			CMD_RegisterCommand("IRSendRaw", IR_SendRaw_Cmd, NULL);
 		}
 	}
