@@ -124,6 +124,7 @@ static int8_t ir_chan = -1;
 static float ir_periodus = 50;   // крок ISR, мкс; змінюється командою IRPeriod
 static uint32_t ir_period_int = 50;  // integer copy of period for the tick-mode ISR
 static int ir_tick_mode = 0;         // 0 = legacy float ISR, 1 = integer tick ISR (IRTick on/off)
+static int ir_blocking = 0;          // IRBlocking 1: IRSendRaw sends with interrupts off, edges timed by HAL_Delay_us
 static int ir_precise_on = 0;        // IRPrecise N: 1 = tick mode applied to all transmissions
 static float ir_precise_normal_period = 50;  // period to restore when IRPrecise 0
 
@@ -792,6 +793,47 @@ extern "C" commandResult_t IR_AC_Cmd(const void *context, const char *cmd, const
 }
 #endif //ENABLE_IRAC
 
+// Blocking send: timer ISR is stopped and interrupts are disabled for the whole frame.
+// Each element is applied as PWM gate state and held with HAL_Delay_us.
+// No ISR and no tick queue are involved, so the timing does not depend on the period.
+static void ir_send_blocking(const uint32_t *t, uint16_t n) {
+	uint32_t space_duty = gIRPinPolarity ? 50 : 0;
+	_timer_disable();
+	noInterrupts();
+	for (uint16_t i = 0; i < n; i++) {
+		uint32_t duty = (i & 1) ? space_duty : pIRsend->pwmduty;   // even = mark, odd = space
+		HAL_PIN_PWM_Update(pIRsend->sendPin, duty);
+		HAL_Delay_us((int)t[i]);
+	}
+	HAL_PIN_PWM_Update(pIRsend->sendPin, space_duty);
+	interrupts();
+	_timer_enable();
+	ir_last_duty = -1;
+}
+
+// IRBlocking 0|1 - 0 = normal (queue + ISR), 1 = blocking precise send for IRSendRaw.
+// While blocking is on, receiving is paused during each send (the timer is stopped).
+extern "C" commandResult_t IR_Blocking_Cmd(const void *context, const char *cmd, const char *args_in, int cmdFlags) {
+	if (!args_in || !*args_in) {
+		ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRBlocking: %s", ir_blocking ? "on" : "off");
+		return CMD_RES_OK;
+	}
+	int newmode;
+	if (args_in[0] == '1' || !my_strnicmp(args_in, "on", 2)) newmode = 1;
+	else if (args_in[0] == '0' || !my_strnicmp(args_in, "off", 3)) newmode = 0;
+	else {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRBlocking: use 0 or 1");
+		return CMD_RES_BAD_ARGUMENT;
+	}
+	if (pIRsend && (pIRsend->timecount > 0 || pIRsend->currentsendtime != 0)) {
+		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRBlocking: transmission in progress, try again later");
+		return CMD_RES_ERROR;
+	}
+	ir_blocking = newmode;
+	ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRBlocking: %s", newmode ? "on (precise blocking send)" : "off (normal)");
+	return CMD_RES_OK;
+}
+
 extern "C" commandResult_t IR_SendRaw_Cmd(const void *context, const char *cmd, const char *args_in, int cmdFlags) {
 	if (!args_in || !*args_in) {
 		ADDLOG_ERROR(LOG_FEATURE_IR, (char *)"IRSendRaw: no arguments");
@@ -866,6 +908,14 @@ extern "C" commandResult_t IR_SendRaw_Cmd(const void *context, const char *cmd, 
 	}
 
 	pIRsend->enableIROut(freq);
+
+	if (ir_blocking) {
+		ir_send_blocking(rawData, count);
+		rtos_delay_milliseconds(100);     // trailing gap, same as the queue path
+		free(rawData);
+		ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IRSendRaw: BLOCKING sent %d timings at %dkHz", count, freq);
+		return CMD_RES_OK;
+	}
 
 	// Відправка без ліміту SEND_MAXBITS з очікуванням звільнення буфера
 	for (uint16_t i = 0; i < count; i++) {
@@ -1040,6 +1090,11 @@ extern "C" void DRV_IR_Init() {
 			//cmddetail:"fn":"IR_Precise_Cmd","file":"driver/drv_ir_new.cpp","requires":"ENABLE_DRIVER_IRREMOTEESP (IRremoteESP8266)",
 			//cmddetail:"examples":""}
 			CMD_RegisterCommand("IRPrecise", IR_Precise_Cmd, NULL);
+			//cmddetail:{"name":"IRBlocking","args":"[0|1]",
+			//cmddetail:"descr":"1 = IRSendRaw sends with interrupts off and HAL_Delay_us timing (precise, pauses RX); 0 = normal",
+			//cmddetail:"fn":"IR_Blocking_Cmd","file":"driver/drv_ir_new.cpp","requires":"ENABLE_DRIVER_IRREMOTEESP (IRremoteESP8266)",
+			//cmddetail:"examples":""}
+			CMD_RegisterCommand("IRBlocking", IR_Blocking_Cmd, NULL);
 			CMD_RegisterCommand("IRSendRaw", IR_SendRaw_Cmd, NULL);
 		}
 	}
