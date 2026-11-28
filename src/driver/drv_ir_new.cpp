@@ -1072,6 +1072,33 @@ void dump(decode_results *results) {
 
 
 
+// Logs the raw timings of a received frame in the same format as IRSendRaw:
+// +mark,-space,+mark,... (rawbuf[0] is the leading gap and is skipped).
+// Printed in lines of 20 values so the log buffer is not overflowed.
+static void ir_log_raw(const decode_results *r) {
+	if (!r || !r->rawbuf || r->rawlen < 2) {
+		ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IR RAW: no raw data");
+		return;
+	}
+	const int per_line = 20;
+	char line[320];
+	int len = 0;
+	int count = 0;
+	line[0] = 0;
+	for (uint16_t i = 1; i < r->rawlen; i++) {
+		uint32_t us = (uint32_t)(r->rawbuf[i] * ir_periodus + 0.5f);
+		len += snprintf(line + len, sizeof(line) - len, "%s%c%u",
+			count ? "," : "", (i & 1) ? '+' : '-', (unsigned)us);
+		count++;
+		if (count == per_line || i == r->rawlen - 1) {
+			ADDLOG_INFO(LOG_FEATURE_IR, (char *)"IR RAW: %s", line);
+			len = 0;
+			count = 0;
+			line[0] = 0;
+		}
+	}
+}
+
 ////////////////////////////////////////////////////
 // this polls the IR receive to see if there was any IR received
 extern "C" void DRV_IR_RunFrame() {
@@ -1125,6 +1152,7 @@ extern "C" void DRV_IR_RunFrame() {
 					//snprintf(out, sizeof(out), "IR_RAW 0x%lX %d", (unsigned long)results.decodedRawData, repeat);
 					snprintf(out, sizeof(out), "IR %s %s", "Unknown", lastIrReceived.c_str());
 					ADDLOG_INFO(LOG_FEATURE_IR, (char *)out);
+					ir_log_raw(&results);
 				}
 				else if (!hasACState(results.decode_type)) {
 					snprintf(out, sizeof(out), "IR %s %lX %lX %d", proto_name.c_str(), (long int)results.address, (long int)results.command, repeat);
@@ -1202,6 +1230,7 @@ extern "C" void DRV_IR_RunFrame() {
 				}
 			} else {
 				ADDLOG_INFO(LOG_FEATURE_IR, "Received Unknown IR ");
+				ir_log_raw(&results);
 			}
 			/*
 			* !!!Important!!! Enable receiving of the next value,
